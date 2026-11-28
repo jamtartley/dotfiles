@@ -1,2 +1,4 @@
 ansible-secret.yml
 group_vars/all
+/bspwm-vm.qcow2
+/result
