@@ -43,7 +43,91 @@ ensure_player() {
     if ! pgrep -u "$(id -u)" -x spotify_player >/dev/null; then
         player -d 9>&- || return 1
     fi
-    wait_for_player
+    wait_for_player && return 0
+    [ "${RECOVERY_ATTEMPTED:-0}" -eq 0 ] || return 1
+    RECOVERY_ATTEMPTED=1
+    recover_player || return 1
+    player -d 9>&- || return 1
+    wait_for_player || fail "Spotify still needs attention after restarting; check for a browser sign-in prompt"
+}
+
+recover_player() {
+    # Only recover a daemon blocked in OAuth after a network failure. Inspect its
+    # own open log rather than a potentially unrelated latest log on disk.
+    python3 - <<'PY'
+import os
+import pathlib
+import select
+import signal
+import subprocess
+import tomllib
+import urllib.parse
+import urllib.request
+
+def recover():
+    config = pathlib.Path.home() / '.config/spotify-player/app.toml'
+    settings = tomllib.loads(config.read_text()) if config.exists() else {}
+    port = urllib.parse.urlparse(
+        settings.get('login_redirect_uri', 'http://127.0.0.1:8989/login')
+    ).port or 80
+    candidates = []
+    for proc in pathlib.Path('/proc').iterdir():
+        if not proc.name.isdigit() or proc.stat().st_uid != os.getuid():
+            continue
+        try:
+            args = (proc / 'cmdline').read_bytes().split(b'\0')[:-1]
+            if len(args) == 2 and pathlib.Path(os.fsdecode(args[0])).name == 'spotify_player' and args[1] in (b'-d', b'--daemon'):
+                candidates.append(proc)
+        except (FileNotFoundError, PermissionError):
+            continue
+    if len(candidates) != 1:
+        return False
+    proc = candidates[0]
+    # Hold the process identity while checking it, so a recycled PID cannot be
+    # signalled if the daemon exits during the network check.
+    with os.fdopen(os.pidfd_open(int(proc.name)), 'rb') as pidfd:
+        listeners = subprocess.check_output(
+            ['ss', '-ltnp', f'sport = :{port}'], text=True, timeout=5
+        )
+        if f'pid={proc.name},' not in listeners:
+            return False
+        logs = []
+        for fd in (proc / 'fd').iterdir():
+            target = fd.resolve()
+            if target.suffix == '.log' and target.is_file():
+                logs.append(target)
+        if len(set(logs)) != 1:
+            return False
+        text = logs[0].read_text(errors='replace').rsplit(
+            'Starting the application as a daemon...', 1
+        )[-1]
+        auth = [line for line in text.splitlines() if 'spotify_player::auth:' in line]
+        if not auth or not all(part in auth[-1] for part in (
+            'Failed to refresh the cached token',
+            'falling back to interactive re-authentication',
+            'error sending request for url (https://accounts.spotify.com/api/token)',
+        )):
+            return False
+        # No credentials are sent: just confirm Spotify is reachable again.
+        with urllib.request.urlopen(
+            'https://accounts.spotify.com/.well-known/openid-configuration', timeout=5
+        ) as response:
+            if response.status != 200:
+                return False
+        print('Restarting daemon blocked by a token-refresh network failure', flush=True)
+        signal.pidfd_send_signal(pidfd.fileno(), signal.SIGTERM)
+        stopped, _, _ = select.select([pidfd], [], [], 5)
+        return bool(stopped)
+
+try:
+    recovered = recover()
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    print(f'Automatic recovery unavailable: {error}', flush=True)
+    recovered = False
+if not recovered:
+    print('Leaving player alone: it may need browser sign-in or network access', flush=True)
+raise SystemExit(0 if recovered else 1)
+PY
 }
 
 wait_for_player() {
@@ -88,7 +172,7 @@ fi
 # Search based on type argument
 exec 9>"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/spotify_search-$(id -u).lock"
 flock -n 9 || fail "Another Spotify search is already running"
-ensure_player || fail "Spotify player did not become ready"
+ensure_player || fail "Spotify player did not become ready; check browser sign-in and network access"
 
 # Search responses can be truncated by the player's local CLI transport.
 SEARCH_RESULTS=
